@@ -382,6 +382,8 @@ def load_sessions():
     custom_titles = {}
     agent_names = {}
     sid_to_project = {}
+    # From the transcript itself, for sessions that history.jsonl doesn't know (e.g. driven by channels, not typing).
+    transcript_info = {}
 
     for f in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
         sid = os.path.basename(f).replace(".jsonl", "")
@@ -389,6 +391,7 @@ def load_sessions():
         project_path = "/" + dirname.lstrip("-").replace("--", "/.").replace("-", "/")
         if project_path.startswith("/home/"):
             sid_to_project[sid] = project_path
+        info = transcript_info.setdefault(sid, {"cwd": "", "first": None, "last": None, "msgs": 0})
 
         # Files of other users aren't readable; skip them instead of crashing.
         if not os.access(f, os.R_OK):
@@ -407,6 +410,16 @@ def load_sessions():
                     custom_titles[entry_sid] = d.get("customTitle", "")
                 elif t == "agent-name":
                     agent_names[entry_sid] = d.get("agentName", "")
+                elif t == "user" and not d.get("isSidechain"):
+                    if not info["cwd"] and d.get("cwd"):
+                        info["cwd"] = d["cwd"]
+                    ts = _iso_ms(d.get("timestamp"))
+                    if ts:
+                        info["first"] = info["first"] or ts
+                        info["last"] = ts
+                    content = d.get("message", {}).get("content")
+                    if isinstance(content, str) or any(c.get("type") == "text" for c in content or [] if isinstance(c, dict)):
+                        info["msgs"] += 1
 
     sessions = OrderedDict()
     if os.path.isfile(HISTORY_PATH):
@@ -435,15 +448,18 @@ def load_sessions():
 
     for f in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
         sid = os.path.basename(f).replace(".jsonl", "")
+        info = transcript_info.get(sid, {})
         if sid not in sessions:
             sessions[sid] = {
                 "sessionId": sid,
-                "project": sid_to_project.get(sid, ""),
+                "project": info.get("cwd") or sid_to_project.get(sid, ""),
                 "firstMessage": "",
-                "firstTimestamp": None,
-                "lastTimestamp": None,
-                "messageCount": 0,
+                "firstTimestamp": info.get("first"),
+                "lastTimestamp": info.get("last"),
+                "messageCount": info.get("msgs", 0),
             }
+        elif info.get("last") and info["last"] > (sessions[sid]["lastTimestamp"] or 0):
+            sessions[sid]["lastTimestamp"] = info["last"]
 
     active = {}
     if os.path.isdir(SESSIONS_DIR):
@@ -470,6 +486,13 @@ def load_sessions():
             info["project"] = sid_to_project[sid]
         result.append(info)
     return result
+
+
+def _iso_ms(ts):
+    try:
+        return int(datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() * 1000)
+    except (AttributeError, ValueError):
+        return None
 
 
 def display_name(s):
