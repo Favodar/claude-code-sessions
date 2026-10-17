@@ -389,6 +389,9 @@ def load_sessions():
         if project_path.startswith("/home/"):
             sid_to_project[sid] = project_path
 
+        # Files of other users aren't readable; skip them instead of crashing.
+        if not os.access(f, os.R_OK):
+            continue
         with open(f) as fh:
             for line in fh:
                 try:
