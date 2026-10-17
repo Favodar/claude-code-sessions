@@ -47,6 +47,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QStatusBar,
@@ -799,6 +800,8 @@ class SessionManager(QMainWindow):
         self.table.setShowGrid(False)
         self.table.doubleClicked.connect(self.on_double_click)
         self.table.clicked.connect(self.on_click)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.on_context_menu)
         self.table.setObjectName("sessionTable")
         content_layout.addWidget(self.table)
 
@@ -1114,6 +1117,27 @@ class SessionManager(QMainWindow):
                 border: none;
                 width: 24px;
             }}
+            QMenu {{
+                background: {t["BG_CARD"]};
+                color: {t["TEXT"]};
+                border: 1px solid {t["BORDER"]};
+                padding: 4px;
+            }}
+            QMenu::item {{
+                padding: 6px 20px;
+                border-radius: 4px;
+            }}
+            QMenu::item:selected {{
+                background: {t["SELECTION"]};
+            }}
+            QMenu::item:disabled {{
+                color: {t["TEXT_MUTED"]};
+            }}
+            QMenu::separator {{
+                height: 1px;
+                background: {t["BORDER"]};
+                margin: 4px 8px;
+            }}
             QComboBox QAbstractItemView {{
                 background: {t["BG_CARD"]};
                 color: {t["TEXT"]};
@@ -1383,14 +1407,41 @@ class SessionManager(QMainWindow):
             if click_x <= 24:
                 sid_item = self.model.item(source_index.row(), COL_SID)
                 if sid_item:
-                    sid = sid_item.text()
-                    current = QColor(session_color(sid, self.custom_colors))
-                    color = QColorDialog.getColor(current, self, f"Frame color: {sid[:8]}...")
-                    if color.isValid():
-                        self.custom_colors[sid] = color.name()
-                        save_custom_colors(self.custom_colors)
-                        name_item = self.model.item(source_index.row(), COL_NAME)
-                        name_item.setData(color, Qt.ItemDataRole.DecorationRole)
+                    self.pick_color(sid_item.text())
+
+    def on_context_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        self.table.selectRow(index.row())
+        sid = self.get_selected_session_id()
+        session = next((s for s in self.sessions if s["sessionId"] == sid), None)
+        if not session:
+            return
+        menu = QMenu(self)
+        menu.addAction("Resume", self.resume_selected)
+        menu.addAction("Fork", lambda: self.resume_selected(fork=True))
+        menu.addSeparator()
+        menu.addAction("Copy session ID", lambda: QApplication.clipboard().setText(sid))
+        if session["project"]:
+            menu.addAction("Copy project path", lambda: QApplication.clipboard().setText(session["project"]))
+        menu.addAction("Frame color...", lambda: self.pick_color(sid))
+        self.extend_context_menu(menu, session)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def extend_context_menu(self, menu, session):
+        """Hook for variants to add entries."""
+
+    def pick_color(self, sid):
+        current = QColor(session_color(sid, self.custom_colors))
+        color = QColorDialog.getColor(current, self, f"Frame color: {sid[:8]}...")
+        if not color.isValid():
+            return
+        self.custom_colors[sid] = color.name()
+        save_custom_colors(self.custom_colors)
+        for row in range(self.model.rowCount()):
+            if self.model.item(row, COL_SID).text() == sid:
+                self.model.item(row, COL_NAME).setData(color, Qt.ItemDataRole.DecorationRole)
 
     def on_double_click(self, index):
         self.resume_selected()
