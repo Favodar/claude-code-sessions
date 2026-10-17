@@ -1,0 +1,10 @@
+.venv/
+build/
+dist/
+*.AppImage
+__pycache__/
+# per-user state and old session dumps (contain message excerpts)
+settings.json
+session_colors.json
+sessions.json
+sessions.md
