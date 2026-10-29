@@ -729,7 +729,7 @@ def launch_framed_terminal(cmd, border_color, title):
 import gi, os, signal, colorsys
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
-from gi.repository import Gtk, Vte, GLib, Gdk
+from gi.repository import Gtk, Vte, GLib, Gdk, Gio, Pango
 
 class FramedTerminal(Gtk.Window):
     def __init__(self):
@@ -758,6 +758,9 @@ class FramedTerminal(Gtk.Window):
         self.terminal.set_cursor_blink_mode(Vte.CursorBlinkMode.ON)
         self.terminal.set_scrollback_lines(10000)
         self.terminal.set_font_scale(1.0)
+        # Under XWayland GTK doesn't see the desktop's font settings and falls back to 10pt; use the configured size.
+        mono = Pango.FontDescription.from_string(Gio.Settings.new("org.gnome.desktop.interface").get_string("monospace-font-name"))
+        self.terminal.set_font(Pango.FontDescription.from_string(f"monospace {{mono.get_size() // Pango.SCALE or 11}}"))
 
         bc = "{border_color}".lstrip("#")
         r0, g0, b0 = int(bc[:2],16)/255, int(bc[2:4],16)/255, int(bc[4:6],16)/255
