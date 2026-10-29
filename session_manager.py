@@ -11,7 +11,6 @@ import random
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import uuid
@@ -684,33 +683,48 @@ def session_color(sid, custom_colors=None):
     return f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}"
 
 
-RAISE_MARKER = "raise-on-SIGUSR1"
-
-
-def raise_terminal(pid):
-    """Bring the framed terminal running this process to the front. False if it isn't in one we can raise."""
-    while pid > 1:
+def _process_tree():
+    """pid -> (ppid, cmdline) for all readable processes."""
+    procs = {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
         try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read()
-            with open(f"/proc/{pid}/stat") as f:
+            with open(f"/proc/{p}/stat") as f:
                 ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                procs[int(p)] = (ppid, f.read().replace(b"\0", b" ").decode(errors="replace"))
         except (OSError, ValueError, IndexError):
-            return False
-        if b"class FramedTerminal" in cmd:
-            # Older framed terminals have no handler; SIGUSR1 would kill them.
-            if RAISE_MARKER.encode() not in cmd:
-                return False
-            os.kill(pid, signal.SIGUSR1)
-            return True
-        pid = ppid
-    return False
+            continue
+    return procs
+
+
+def framed_terminals(needle=None, pid=None):
+    """Framed terminal pids running a process whose command line contains `needle`, or that is an ancestor of `pid`."""
+    procs = _process_tree()
+    found = []
+    for p, (ppid, cmd) in procs.items():
+        if (needle and needle in cmd) or p == pid:
+            while p > 1 and p in procs:
+                if "class FramedTerminal" in procs[p][1]:
+                    found.append(p)
+                    break
+                p = procs[p][0]
+    return list(dict.fromkeys(found))
+
+
+def raise_terminal(term_pid):
+    """Bring a framed terminal to the front. Only X11 windows can be activated from outside on COSMIC, so framed
+    terminals run under XWayland; ones opened before that (native Wayland) return False."""
+    if not shutil.which("xdotool"):
+        return False
+    out = subprocess.run(["xdotool", "search", "--pid", str(term_pid)], capture_output=True, text=True).stdout.split()
+    return bool(out) and subprocess.run(["xdotool", "windowactivate", out[-1]], capture_output=True).returncode == 0
 
 
 def launch_framed_terminal(cmd, border_color, title):
     """Launch a VTE terminal inside a GTK window with a colored border."""
     script = f'''
-# {RAISE_MARKER}
 import gi, os, signal, colorsys
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
@@ -808,13 +822,13 @@ class FramedTerminal(Gtk.Window):
 
 win = FramedTerminal()
 win.show_all()
-GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (win.set_urgency_hint(True), win.present(), True)[-1])
 Gtk.main()
 '''
     python = shutil.which("python3") or shutil.which("python") or sys.executable
     subprocess.Popen(
         [python, "-c", script],
         start_new_session=True,
+        env={**os.environ, "GDK_BACKEND": "x11"},
     )
 
 
@@ -1736,10 +1750,13 @@ class SessionManager(QMainWindow):
 
     def show_terminal(self, session):
         pid = (session.get("activeInfo") or {}).get("pid")
-        if pid and raise_terminal(pid):
-            self.statusbar.showMessage("Asked its terminal to come to the front")
+        terms = framed_terminals(needle=session["sessionId"], pid=pid)
+        if any(raise_terminal(t) for t in terms):
+            self.statusbar.showMessage("Brought its terminal to the front")
+        elif terms:
+            self.statusbar.showMessage("Its terminal was opened before raising was supported; find it on your desktop")
         else:
-            self.statusbar.showMessage(f"Running (pid {pid}) in a terminal this launcher can't raise; find it on your desktop")
+            self.statusbar.showMessage("It runs in a terminal this launcher didn't open; find it on your desktop")
 
     def deep_search(self):
         text = self.search.text().strip()
