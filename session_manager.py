@@ -482,6 +482,14 @@ def load_sessions():
     project_sids = {os.path.basename(f).replace(".jsonl", "")
                      for f in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl"))}
 
+    for sid, fresh in fresh_sessions().items():
+        if sid not in sessions:
+            sessions[sid] = {"sessionId": sid, "project": fresh["cwd"], "firstMessage": "", "fresh": True,
+                             "firstTimestamp": fresh["started"], "lastTimestamp": fresh["started"], "messageCount": 0}
+            custom_titles.setdefault(sid, fresh["name"])
+            active.setdefault(sid, {"name": fresh["name"]})
+            project_sids.add(sid)
+
     result = []
     for sid, info in sessions.items():
         info["aiTitle"] = titles.get(sid, "")
@@ -494,6 +502,29 @@ def load_sessions():
             info["project"] = sid_to_project[sid]
         result.append(info)
     return result
+
+
+def fresh_sessions():
+    """Running `claude --session-id` processes. Claude Code writes nothing to disk before the first message,
+    so a session started a moment ago is only visible here."""
+    found = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().decode(errors="replace").split("\0")
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+            started = int(os.stat(f"/proc/{pid}").st_ctime * 1000)
+        except OSError:
+            continue
+        if os.path.basename(args[0]) != "claude" and "/claude/versions/" not in args[0]:
+            continue
+        if "--session-id" in args[:-1]:
+            sid = args[args.index("--session-id") + 1]
+            name = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-n", "--name")), "")
+            found[sid] = {"cwd": cwd, "name": name, "started": started}
+    return found
 
 
 def _iso_ms(ts):
@@ -1003,6 +1034,10 @@ class SessionManager(QMainWindow):
 
         self.apply_style()
         self.reload()
+        # New sessions (and a first message turning them into transcripts) show up without pressing Refresh.
+        self._session_timer = QTimer(self)
+        self._session_timer.timeout.connect(self.auto_reload)
+        self._session_timer.start(5_000)
 
         # ── Persist settings on change ──
         self.theme_combo.currentIndexChanged.connect(self._save_settings)
@@ -1379,7 +1414,20 @@ class SessionManager(QMainWindow):
             }}
         """)
 
+    def session_snapshot(self):
+        return frozenset(glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl"))), frozenset(fresh_sessions())
+
+    def auto_reload(self):
+        if self._screensaver_active or self.session_snapshot() == self._snapshot:
+            return
+        sid = self.get_selected_session_id()
+        self.reload()
+        for row in range(self.proxy.rowCount()):
+            if self.proxy.index(row, COL_SID).data() == sid:
+                self.table.selectRow(row)
+
     def reload(self):
+        self._snapshot = self.session_snapshot()
         self.sessions = load_sessions()
         self.model.removeRows(0, self.model.rowCount())
 
@@ -1548,6 +1596,9 @@ class SessionManager(QMainWindow):
         session = next((s for s in self.sessions if s["sessionId"] == sid), None)
         if session and not session.get("resumable", True):
             self.statusbar.showMessage("Session data missing — not resumable")
+            return
+        if session and session.get("fresh"):
+            self.statusbar.showMessage("This session is open in its terminal and has no messages yet; nothing to resume")
             return
 
         proj_idx = self.table.selectionModel().selectedRows(COL_PROJECT)
