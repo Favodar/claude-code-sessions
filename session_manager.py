@@ -8,9 +8,12 @@ import json
 import math
 import os
 import random
+import re
+import shlex
 import shutil
 import subprocess
 import sys
+import uuid
 from collections import OrderedDict
 from datetime import datetime
 
@@ -39,6 +42,9 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect,
@@ -48,6 +54,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QStatusBar,
@@ -60,6 +67,7 @@ CLAUDE_DIR = os.path.expanduser("~/.claude")
 HISTORY_PATH = os.path.join(CLAUDE_DIR, "history.jsonl")
 SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
 PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
+SESSIONS_ROOT = os.path.expanduser("~/claude-sessions")
 
 TERMINAL_CANDIDATES = [
     "cosmic-term", "kitty", "alacritty", "wezterm",
@@ -677,6 +685,61 @@ Gtk.main()
     )
 
 
+def folder_slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:48].strip("-")
+
+
+class NewSessionDialog(QDialog):
+    """Optional name and a folder in the sessions root for a fresh session. `checks` return an error text or None."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("New Session")
+        self.setMinimumWidth(480)
+        self.checks = [self.check_folder]
+        self.form = QFormLayout(self)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("optional")
+        self.folder = QLineEdit()
+        self.folder.setPlaceholderText(datetime.now().strftime("session-%Y%m%d-%H%M"))
+        self.folder_edited = False
+        self.name.textChanged.connect(self.follow_name)
+        self.folder.textEdited.connect(lambda: setattr(self, "folder_edited", True))
+        self.form.addRow("Name", self.name)
+        self.form.addRow(f"Folder in {shorten_project(SESSIONS_ROOT)}/", self.folder)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Start")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self.form.addRow(buttons)
+
+    def follow_name(self, text):
+        if not self.folder_edited:
+            self.folder.setText(folder_slug(text))
+
+    def project(self):
+        return os.path.join(SESSIONS_ROOT, self.folder.text().strip() or self.folder.placeholderText())
+
+    def check_folder(self):
+        folder = self.folder.text().strip()
+        if folder and not re.fullmatch(r"[A-Za-z0-9._-]+", folder) or folder in (".", ".."):
+            return "Folder: one name, letters, digits, dot, dash and underscore only."
+        if os.path.isdir(self.project()) and os.listdir(self.project()):
+            if QMessageBox.question(self, "New Session", f"{self.project()} already exists and isn't empty. Start the session there anyway?") \
+                    != QMessageBox.StandardButton.Yes:
+                return ""
+        return None
+
+    def accept(self):
+        for check in self.checks:
+            error = check()
+            if error is not None:
+                if error:
+                    QMessageBox.warning(self, "New Session", error)
+                return
+        super().accept()
+
+
 def shorten_project(path):
     home = os.path.expanduser("~")
     if path and path.startswith(home):
@@ -888,6 +951,14 @@ class SessionManager(QMainWindow):
         self.fork_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fork_btn.clicked.connect(lambda: self.resume_selected(fork=True))
         action_bar.addWidget(self.fork_btn)
+
+        self.new_btn = QPushButton("New Session")
+        self.new_btn.setObjectName("secondaryBtn")
+        self.new_btn.setMinimumHeight(44)
+        self.new_btn.setToolTip(f"Start a fresh session in a new folder in {SESSIONS_ROOT}")
+        self.new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_btn.clicked.connect(self.new_session)
+        action_bar.addWidget(self.new_btn)
 
         action_bar.addStretch()
 
@@ -1487,18 +1558,44 @@ class SessionManager(QMainWindow):
         cmd = f"{CLAUDE_BIN} -r {sid}"
         if fork:
             cmd += " --fork-session"
-        if self.chk_skip_perms.isChecked():
-            cmd += " --dangerously-skip-permissions"
-        if self.chk_verbose.isChecked():
-            cmd += " --verbose"
-        if self.chk_bare.isChecked():
-            cmd += " --bare"
+        cmd += self.launch_flags()
 
         full_cmd = f"cd {project} && {cmd}" if project and os.path.isdir(project) else cmd
+        name_idx = self.table.selectionModel().selectedRows(COL_NAME)
+        title = name_idx[0].data() if name_idx and name_idx[0].data() else sid[:12]
+        self.launch_terminal(sid, full_cmd, cmd, title)
 
+    def launch_flags(self):
+        flags = ""
+        if self.chk_skip_perms.isChecked():
+            flags += " --dangerously-skip-permissions"
+        if self.chk_verbose.isChecked():
+            flags += " --verbose"
+        if self.chk_bare.isChecked():
+            flags += " --bare"
+        return flags
+
+    def new_session(self):
+        dialog = NewSessionDialog(self)
+        self.extend_new_session_dialog(dialog)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.start_new_session(dialog)
+
+    def extend_new_session_dialog(self, dialog):
+        """Hook for forks to add options to the New Session dialog."""
+
+    def start_new_session(self, dialog):
+        name, project = dialog.name.text().strip(), dialog.project()
+        os.makedirs(project, exist_ok=True)
+        sid = str(uuid.uuid4())
+        cmd = f"{CLAUDE_BIN} --session-id {sid}"
+        if name:
+            cmd += f" -n {shlex.quote(name)}"
+        cmd += self.launch_flags()
+        self.launch_terminal(sid, f"cd {shlex.quote(project)} && {cmd}", cmd, name or os.path.basename(project))
+
+    def launch_terminal(self, sid, full_cmd, cmd, title):
         if self.chk_framed.isChecked():
-            name_idx = self.table.selectionModel().selectedRows(COL_NAME)
-            title = name_idx[0].data() if name_idx and name_idx[0].data() else sid[:12]
             bg = session_color(sid, self.custom_colors)
             launch_framed_terminal(full_cmd, bg, title)
             self.statusbar.showMessage(f"Launched (framed): {cmd}")
