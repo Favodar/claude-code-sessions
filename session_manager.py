@@ -11,6 +11,7 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import uuid
@@ -30,7 +31,7 @@ def _has_vte():
 HAS_VTE = _has_vte()
 
 from PyQt6.QtCore import (
-    Qt, QSortFilterProxyModel, QPropertyAnimation, QTimer,
+    Qt, QSortFilterProxyModel, QPropertyAnimation, QTimer, QProcess,
     QEasingCurve, pyqtProperty, QRect, QPoint, QEvent,
 )
 from PyQt6.QtGui import (
@@ -50,6 +51,7 @@ from PyQt6.QtWidgets import (
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -68,6 +70,7 @@ HISTORY_PATH = os.path.join(CLAUDE_DIR, "history.jsonl")
 SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
 PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
 SESSIONS_ROOT = os.path.expanduser("~/claude-sessions")
+TRANSCRIPT_CACHE = os.path.expanduser("~/.cache/claude-code-sessions/transcripts.json")
 
 TERMINAL_CANDIDATES = [
     "cosmic-term", "kitty", "alacritty", "wezterm",
@@ -385,49 +388,108 @@ class GlowBar(QWidget):
 
 # ── Data loading ──
 
+QUEUE_KEEP = 200
+
+
+def _scan_transcript(path, entry):
+    """Parse only what was appended since the last scan; transcripts are append-only and can be hundreds of MB."""
+    st = os.stat(path)
+    if not entry or entry["ino"] != st.st_ino or st.st_size < entry["offset"]:
+        entry = {"ino": st.st_ino, "offset": 0, "titles": {}, "custom": {}, "agents": {},
+                 "cwd": "", "first": None, "last": None, "msgs": 0, "queue": []}
+    if st.st_size == entry["offset"]:
+        return entry, False
+    with open(path, "rb") as fh:
+        fh.seek(entry["offset"])
+        data = fh.read()
+    end = data.rfind(b"\n") + 1
+    entry["offset"] += end
+    sid = os.path.basename(path)[:-len(".jsonl")]
+    for line in data[:end].splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        t = d.get("type", "")
+        entry_sid = d.get("sessionId", sid)
+        if t == "ai-title":
+            entry["titles"][entry_sid] = d.get("aiTitle", "")
+        elif t == "custom-title":
+            entry["custom"][entry_sid] = d.get("customTitle", "")
+        elif t == "agent-name":
+            entry["agents"][entry_sid] = d.get("agentName", "")
+        elif t == "queue-operation":
+            entry["queue"] = (entry["queue"] + [[_iso_ms(d.get("timestamp")), d.get("operation")]])[-QUEUE_KEEP:]
+        elif t == "user" and not d.get("isSidechain"):
+            if not entry["cwd"] and d.get("cwd"):
+                entry["cwd"] = d["cwd"]
+            ts = _iso_ms(d.get("timestamp"))
+            if ts:
+                entry["first"] = entry["first"] or ts
+                entry["last"] = ts
+            content = d.get("message", {}).get("content")
+            if isinstance(content, str) or any(c.get("type") == "text" for c in content or [] if isinstance(c, dict)):
+                entry["msgs"] += 1
+    return entry, True
+
+
+def load_transcripts():
+    """path -> parsed summary of every readable transcript, cached in TRANSCRIPT_CACHE."""
+    try:
+        with open(TRANSCRIPT_CACHE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    out, changed = {}, False
+    for f in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
+        # Files of other users aren't readable; skip them instead of crashing.
+        if not os.access(f, os.R_OK):
+            continue
+        try:
+            out[f], scanned = _scan_transcript(f, cache.get(f))
+        except OSError:
+            continue
+        changed |= scanned
+    if changed or out.keys() != cache.keys():
+        os.makedirs(os.path.dirname(TRANSCRIPT_CACHE), exist_ok=True)
+        tmp = TRANSCRIPT_CACHE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(out, f)
+        os.replace(tmp, TRANSCRIPT_CACHE)
+    return out
+
+
+def queued_messages(entry, since_ms):
+    """Messages Claude Code queued for the session and hasn't handled yet, counting only the process started at since_ms."""
+    n = 0
+    for ts, op in entry["queue"]:
+        if ts and ts >= since_ms:
+            n = n + 1 if op == "enqueue" else max(n - 1, 0)
+    return n
+
+
 def load_sessions():
     titles = {}
     custom_titles = {}
     agent_names = {}
     sid_to_project = {}
+    sid_to_path = {}
     # From the transcript itself, for sessions that history.jsonl doesn't know (e.g. driven by channels, not typing).
     transcript_info = {}
 
     for f in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
-        sid = os.path.basename(f).replace(".jsonl", "")
         dirname = os.path.basename(os.path.dirname(f))
         project_path = "/" + dirname.lstrip("-").replace("--", "/.").replace("-", "/")
         if project_path.startswith("/home/"):
-            sid_to_project[sid] = project_path
-        info = transcript_info.setdefault(sid, {"cwd": "", "first": None, "last": None, "msgs": 0})
+            sid_to_project[os.path.basename(f).replace(".jsonl", "")] = project_path
 
-        # Files of other users aren't readable; skip them instead of crashing.
-        if not os.access(f, os.R_OK):
-            continue
-        with open(f) as fh:
-            for line in fh:
-                try:
-                    d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                t = d.get("type", "")
-                entry_sid = d.get("sessionId", sid)
-                if t == "ai-title":
-                    titles[entry_sid] = d.get("aiTitle", "")
-                elif t == "custom-title":
-                    custom_titles[entry_sid] = d.get("customTitle", "")
-                elif t == "agent-name":
-                    agent_names[entry_sid] = d.get("agentName", "")
-                elif t == "user" and not d.get("isSidechain"):
-                    if not info["cwd"] and d.get("cwd"):
-                        info["cwd"] = d["cwd"]
-                    ts = _iso_ms(d.get("timestamp"))
-                    if ts:
-                        info["first"] = info["first"] or ts
-                        info["last"] = ts
-                    content = d.get("message", {}).get("content")
-                    if isinstance(content, str) or any(c.get("type") == "text" for c in content or [] if isinstance(c, dict)):
-                        info["msgs"] += 1
+    for f, entry in load_transcripts().items():
+        sid = os.path.basename(f).replace(".jsonl", "")
+        sid_to_path[sid] = f
+        transcript_info[sid] = entry
+        titles.update(entry["titles"])
+        custom_titles.update(entry["custom"])
+        agent_names.update(entry["agents"])
 
     sessions = OrderedDict()
     if os.path.isfile(HISTORY_PATH):
@@ -487,7 +549,7 @@ def load_sessions():
             sessions[sid] = {"sessionId": sid, "project": fresh["cwd"], "firstMessage": "", "fresh": True,
                              "firstTimestamp": fresh["started"], "lastTimestamp": fresh["started"], "messageCount": 0}
             custom_titles.setdefault(sid, fresh["name"])
-            active.setdefault(sid, {"name": fresh["name"]})
+            active.setdefault(sid, {"name": fresh["name"], "pid": fresh["pid"]})
             project_sids.add(sid)
 
     result = []
@@ -498,6 +560,7 @@ def load_sessions():
         info["active"] = sid in active
         info["activeInfo"] = active.get(sid)
         info["resumable"] = sid in project_sids
+        info["path"] = sid_to_path.get(sid)
         if not info["project"] and sid in sid_to_project:
             info["project"] = sid_to_project[sid]
         result.append(info)
@@ -523,7 +586,7 @@ def fresh_sessions():
         if "--session-id" in args[:-1]:
             sid = args[args.index("--session-id") + 1]
             name = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-n", "--name")), "")
-            found[sid] = {"cwd": cwd, "name": name, "started": started}
+            found[sid] = {"cwd": cwd, "name": name, "started": started, "pid": int(pid)}
     return found
 
 
@@ -565,6 +628,7 @@ def relative_time(ts):
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CUSTOM_COLORS_PATH = os.path.join(_APP_DIR, "session_colors.json")
+ARCHIVE_PATH = os.path.join(_APP_DIR, "archived.json")
 SETTINGS_PATH = os.path.join(_APP_DIR, "settings.json")
 
 
@@ -598,6 +662,19 @@ def save_custom_colors(colors):
         json.dump(colors, f, indent=2)
 
 
+def load_archived():
+    try:
+        with open(ARCHIVE_PATH) as f:
+            return set(json.load(f))
+    except (OSError, ValueError):
+        return set()
+
+
+def save_archived(archived):
+    with open(ARCHIVE_PATH, "w") as f:
+        json.dump(sorted(archived), f)
+
+
 def session_color(sid, custom_colors=None):
     if custom_colors and sid in custom_colors:
         return custom_colors[sid]
@@ -607,9 +684,33 @@ def session_color(sid, custom_colors=None):
     return f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}"
 
 
+RAISE_MARKER = "raise-on-SIGUSR1"
+
+
+def raise_terminal(pid):
+    """Bring the framed terminal running this process to the front. False if it isn't in one we can raise."""
+    while pid > 1:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read()
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return False
+        if b"class FramedTerminal" in cmd:
+            # Older framed terminals have no handler; SIGUSR1 would kill them.
+            if RAISE_MARKER.encode() not in cmd:
+                return False
+            os.kill(pid, signal.SIGUSR1)
+            return True
+        pid = ppid
+    return False
+
+
 def launch_framed_terminal(cmd, border_color, title):
     """Launch a VTE terminal inside a GTK window with a colored border."""
     script = f'''
+# {RAISE_MARKER}
 import gi, os, signal, colorsys
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
@@ -707,6 +808,7 @@ class FramedTerminal(Gtk.Window):
 
 win = FramedTerminal()
 win.show_all()
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: (win.set_urgency_hint(True), win.present(), True)[-1])
 Gtk.main()
 '''
     python = shutil.which("python3") or shutil.which("python") or sys.executable
@@ -782,6 +884,17 @@ class SessionFilterProxy(QSortFilterProxyModel):
     def __init__(self):
         super().__init__()
         self.project_filter = ""
+        self.archived = set()
+        self.show_archived = False
+        self.deep_sids = None  # session IDs whose transcript contains the search text
+
+    def set_show_archived(self, show):
+        self.show_archived = show
+        self.invalidateFilter()
+
+    def set_deep_sids(self, sids):
+        self.deep_sids = sids
+        self.invalidateFilter()
 
     def set_project_filter(self, project):
         self.project_filter = project
@@ -789,8 +902,12 @@ class SessionFilterProxy(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, row, parent):
         model = self.sourceModel()
+        sid_item = model.item(row, COL_SID)
+        sid = sid_item.text() if sid_item else ""
+        if (sid in self.archived) != self.show_archived:
+            return False
         text = self.filterRegularExpression().pattern().lower()
-        if text:
+        if text and not (self.deep_sids is not None and sid in self.deep_sids):
             match = False
             for col in SEARCHABLE_COLS:
                 item = model.item(row, col)
@@ -879,6 +996,16 @@ class SessionManager(QMainWindow):
         self.search.setMinimumHeight(36)
         self.search.setObjectName("searchInput")
         bar_layout.addWidget(self.search, stretch=3)
+
+        self.chk_deep = QCheckBox("In conversations")
+        self.chk_deep.setToolTip("Also search the full text of every conversation")
+        self.chk_deep.setCursor(Qt.CursorShape.PointingHandCursor)
+        bar_layout.addWidget(self.chk_deep)
+
+        self.chk_archived = QCheckBox("Archived")
+        self.chk_archived.setToolTip("Show archived sessions instead of the others")
+        self.chk_archived.setCursor(Qt.CursorShape.PointingHandCursor)
+        bar_layout.addWidget(self.chk_archived)
 
         proj_label = QLabel("Project")
         proj_label.setObjectName("filterLabel")
@@ -1012,6 +1139,13 @@ class SessionManager(QMainWindow):
 
         # ── Signals ──
         self.search.textChanged.connect(self.proxy.setFilterFixedString)
+        self._deep_timer = QTimer(self)
+        self._deep_timer.setSingleShot(True)
+        self._deep_timer.timeout.connect(self.deep_search)
+        self._deep_proc = None
+        self.search.textChanged.connect(lambda: self._deep_timer.start(400))
+        self.chk_deep.toggled.connect(self.deep_search)
+        self.chk_archived.toggled.connect(self.proxy.set_show_archived)
         self.project_combo.currentTextChanged.connect(self.on_project_filter)
         self.table.selectionModel().selectionChanged.connect(self.on_selection_changed)
         self.chk_skip_perms.toggled.connect(self.update_cmd_preview)
@@ -1429,6 +1563,7 @@ class SessionManager(QMainWindow):
     def reload(self):
         self._snapshot = self.session_snapshot()
         self.sessions = load_sessions()
+        self.proxy.archived = load_archived()
         self.model.removeRows(0, self.model.rowCount())
 
         projects = set()
@@ -1498,9 +1633,11 @@ class SessionManager(QMainWindow):
 
         titled = sum(1 for s in self.sessions if display_name(s))
         active_count = sum(1 for s in self.sessions if s["active"])
+        archived = sum(1 for s in self.sessions if s["sessionId"] in self.proxy.archived)
         self.session_count_label.setText(
-            f"{len(self.sessions)} sessions  |  {titled} named  |  {active_count} active"
+            f"{len(self.sessions)} sessions  |  {titled} named  |  {active_count} active  |  {archived} archived"
         )
+        self.proxy.invalidateFilter()
         self.statusbar.showMessage("Ready")
 
     def _item(self, text, sort_value=None):
@@ -1568,11 +1705,64 @@ class SessionManager(QMainWindow):
         if session["project"]:
             menu.addAction("Copy project path", lambda: QApplication.clipboard().setText(session["project"]))
         menu.addAction("Frame color...", lambda: self.pick_color(sid))
+        rename = menu.addAction("Rename...", lambda: self.rename(session))
+        rename.setEnabled(bool(session.get("path")))
+        if session["active"]:
+            menu.addAction("Show terminal", lambda: self.show_terminal(session))
+        archived = sid in self.proxy.archived
+        menu.addAction("Unarchive" if archived else "Archive", lambda: self.set_archived(sid, not archived))
         self.extend_context_menu(menu, session)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def extend_context_menu(self, menu, session):
         """Hook for variants to add entries."""
+
+    def rename(self, session):
+        name, ok = QInputDialog.getText(self, "Rename session", "Name:", text=display_name(session))
+        if not ok or not name.strip():
+            return
+        # Same record Claude Code's /rename appends, so `claude -r` shows the name too.
+        with open(session["path"], "a") as f:
+            f.write(json.dumps({"type": "custom-title", "customTitle": name.strip(), "sessionId": session["sessionId"]}, separators=(",", ":")) + "\n")
+        self.reload()
+
+    def set_archived(self, sid, archived):
+        if archived:
+            self.proxy.archived.add(sid)
+        else:
+            self.proxy.archived.discard(sid)
+        save_archived(self.proxy.archived)
+        self.reload()
+
+    def show_terminal(self, session):
+        pid = (session.get("activeInfo") or {}).get("pid")
+        if pid and raise_terminal(pid):
+            self.statusbar.showMessage("Asked its terminal to come to the front")
+        else:
+            self.statusbar.showMessage(f"Running (pid {pid}) in a terminal this launcher can't raise; find it on your desktop")
+
+    def deep_search(self):
+        text = self.search.text().strip()
+        if self._deep_proc:
+            self._deep_proc.kill()
+            self._deep_proc = None
+        if not self.chk_deep.isChecked() or len(text) < 3 or not shutil.which("rg"):
+            self.proxy.set_deep_sids(None)
+            return
+        proc = QProcess(self)
+        self._deep_proc = proc
+
+        def finished(_code, _status):
+            if self._deep_proc is not proc:
+                return
+            self._deep_proc = None
+            out = bytes(proc.readAllStandardOutput()).decode(errors="replace").split("\n")
+            self.proxy.set_deep_sids({os.path.basename(p)[:-len(".jsonl")] for p in out if p.endswith(".jsonl")})
+            self.statusbar.showMessage(f"Found in {self.proxy.rowCount()} sessions")
+
+        proc.finished.connect(finished)
+        self.statusbar.showMessage("Searching conversations...")
+        proc.start("rg", ["-l", "-i", "-F", "--no-messages", "-g", "*.jsonl", "--", text, PROJECTS_DIR])
 
     def pick_color(self, sid):
         current = QColor(session_color(sid, self.custom_colors))
@@ -1597,8 +1787,8 @@ class SessionManager(QMainWindow):
         if session and not session.get("resumable", True):
             self.statusbar.showMessage("Session data missing — not resumable")
             return
-        if session and session.get("fresh"):
-            self.statusbar.showMessage("This session is open in its terminal and has no messages yet; nothing to resume")
+        if session and session["active"] and not fork:
+            self.show_terminal(session)
             return
 
         proj_idx = self.table.selectionModel().selectedRows(COL_PROJECT)
