@@ -704,7 +704,8 @@ def framed_terminals(needle=None, pid=None):
     procs = _process_tree()
     found = []
     for p, (ppid, cmd) in procs.items():
-        if (needle and needle in cmd) or p == pid:
+        # The terminal's own script contains the command it started, even after that command has exited.
+        if (needle and needle in cmd and "class FramedTerminal" not in cmd) or p == pid:
             while p > 1 and p in procs:
                 if "class FramedTerminal" in procs[p][1]:
                     found.append(p)
