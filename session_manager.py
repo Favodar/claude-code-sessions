@@ -1093,6 +1093,11 @@ class SessionManager(QMainWindow):
         self.chk_bare.setCursor(Qt.CursorShape.PointingHandCursor)
         flags_layout.addWidget(self.chk_bare)
 
+        self.chk_chrome = QCheckBox("--chrome")
+        self.chk_chrome.setToolTip("Enable Claude in Chrome integration")
+        self.chk_chrome.setCursor(Qt.CursorShape.PointingHandCursor)
+        flags_layout.addWidget(self.chk_chrome)
+
         flags_layout.addStretch()
 
         self.chk_framed = QCheckBox("Framed terminals")
@@ -1169,6 +1174,7 @@ class SessionManager(QMainWindow):
         self.chk_skip_perms.toggled.connect(self.update_cmd_preview)
         self.chk_verbose.toggled.connect(self.update_cmd_preview)
         self.chk_bare.toggled.connect(self.update_cmd_preview)
+        self.chk_chrome.toggled.connect(self.update_cmd_preview)
 
         # ── Load saved settings ──
         self._loading_settings = True
@@ -1179,6 +1185,7 @@ class SessionManager(QMainWindow):
         self.chk_skip_perms.setChecked(s.get("skip_perms", False))
         self.chk_verbose.setChecked(s.get("verbose", False))
         self.chk_bare.setChecked(s.get("bare", False))
+        self.chk_chrome.setChecked(s.get("chrome", False))
         if HAS_VTE:
             self.chk_framed.setChecked(s.get("framed", True))
         self.chk_screensaver.setChecked(s.get("screensaver", True))
@@ -1196,6 +1203,7 @@ class SessionManager(QMainWindow):
         self.chk_skip_perms.toggled.connect(self._save_settings)
         self.chk_verbose.toggled.connect(self._save_settings)
         self.chk_bare.toggled.connect(self._save_settings)
+        self.chk_chrome.toggled.connect(self._save_settings)
         self.chk_framed.toggled.connect(self._save_settings)
         self.chk_screensaver.toggled.connect(self._on_screensaver_toggled)
         self.chk_screensaver.toggled.connect(self._save_settings)
@@ -1250,6 +1258,7 @@ class SessionManager(QMainWindow):
             "skip_perms": self.chk_skip_perms.isChecked(),
             "verbose": self.chk_verbose.isChecked(),
             "bare": self.chk_bare.isChecked(),
+            "chrome": self.chk_chrome.isChecked(),
             "framed": self.chk_framed.isChecked(),
             "screensaver": self.chk_screensaver.isChecked(),
         })
@@ -1677,15 +1686,7 @@ class SessionManager(QMainWindow):
             self.cmd_preview.setText("")
             return
         cmd = f"claude -r {sid[:8]}..."
-        flags = []
-        if self.chk_skip_perms.isChecked():
-            flags.append("--dangerously-skip-permissions")
-        if self.chk_verbose.isChecked():
-            flags.append("--verbose")
-        if self.chk_bare.isChecked():
-            flags.append("--bare")
-        if flags:
-            cmd += " " + " ".join(flags)
+        cmd += self.launch_flags()
         self.cmd_preview.setText(cmd)
 
     def get_selected_session_id(self):
@@ -1835,6 +1836,8 @@ class SessionManager(QMainWindow):
             flags += " --verbose"
         if self.chk_bare.isChecked():
             flags += " --bare"
+        if self.chk_chrome.isChecked():
+            flags += " --chrome"
         return flags
 
     def new_session(self):
