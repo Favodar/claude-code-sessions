@@ -725,6 +725,14 @@ def raise_terminal(term_pid):
     return bool(out) and subprocess.run(["xdotool", "windowactivate", out[-1]], capture_output=True).returncode == 0
 
 
+def terminal_env(**extra):
+    """Our environment minus a parent Claude Code session's variables. If this app was started from inside a Claude
+    session, sessions launched from it would otherwise count as that session's children and save no transcript."""
+    env = {k: v for k, v in os.environ.items()
+           if not (k == "CLAUDECODE" or k.startswith("CLAUDE_CODE_") or k in ("CLAUDE_PID", "CLAUDE_EFFORT"))}
+    return {**env, **extra}
+
+
 def launch_framed_terminal(cmd, border_color, title):
     """Launch a VTE terminal inside a GTK window with a colored border."""
     script = f'''
@@ -834,7 +842,7 @@ Gtk.main()
     subprocess.Popen(
         [python, "-c", script],
         start_new_session=True,
-        env={**os.environ, "GDK_BACKEND": "x11"},
+        env=terminal_env(GDK_BACKEND="x11"),
     )
 
 
@@ -1881,12 +1889,12 @@ class SessionManager(QMainWindow):
             flag = TERMINAL_EXEC_FLAG.get(TERMINAL, "-e")
             args = [TERMINAL] + flag.split() + ["bash", "-c", f'{full_cmd}; exec bash']
             try:
-                subprocess.Popen(args, start_new_session=True)
+                subprocess.Popen(args, start_new_session=True, env=terminal_env())
                 self.statusbar.showMessage(f"Launched: {cmd}")
             except FileNotFoundError:
                 subprocess.Popen(
                     ["x-terminal-emulator", "-e", "bash", "-c", f'{full_cmd}; exec bash'],
-                    start_new_session=True,
+                    start_new_session=True, env=terminal_env(),
                 )
                 self.statusbar.showMessage(f"Launched (fallback): {cmd}")
 
