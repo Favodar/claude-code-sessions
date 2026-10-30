@@ -69,6 +69,8 @@ HISTORY_PATH = os.path.join(CLAUDE_DIR, "history.jsonl")
 SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
 PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
 SESSIONS_ROOT = os.path.expanduser("~/claude-sessions")
+# Saved "chrome" setting -> checkbox state; anything else (older true/false saves) is the default: no flag.
+CHROME_STATES = {"on": Qt.CheckState.Checked, "off": Qt.CheckState.Unchecked, "default": Qt.CheckState.PartiallyChecked}
 TRANSCRIPT_CACHE = os.path.expanduser("~/.cache/claude-code-sessions/transcripts.json")
 
 TERMINAL_CANDIDATES = [
@@ -1093,8 +1095,11 @@ class SessionManager(QMainWindow):
         self.chk_bare.setCursor(Qt.CursorShape.PointingHandCursor)
         flags_layout.addWidget(self.chk_bare)
 
-        self.chk_chrome = QCheckBox("--chrome")
-        self.chk_chrome.setToolTip("Enable Claude in Chrome integration")
+        # Three states: Claude Code's default (no flag), --chrome, --no-chrome.
+        self.chk_chrome = QCheckBox()
+        self.chk_chrome.setTristate(True)
+        self.chk_chrome.setToolTip("Claude in Chrome: default (no flag) / --chrome / --no-chrome")
+        self.chk_chrome.stateChanged.connect(self._chrome_label)
         self.chk_chrome.setCursor(Qt.CursorShape.PointingHandCursor)
         flags_layout.addWidget(self.chk_chrome)
 
@@ -1174,7 +1179,7 @@ class SessionManager(QMainWindow):
         self.chk_skip_perms.toggled.connect(self.update_cmd_preview)
         self.chk_verbose.toggled.connect(self.update_cmd_preview)
         self.chk_bare.toggled.connect(self.update_cmd_preview)
-        self.chk_chrome.toggled.connect(self.update_cmd_preview)
+        self.chk_chrome.stateChanged.connect(self.update_cmd_preview)
 
         # ── Load saved settings ──
         self._loading_settings = True
@@ -1185,7 +1190,8 @@ class SessionManager(QMainWindow):
         self.chk_skip_perms.setChecked(s.get("skip_perms", False))
         self.chk_verbose.setChecked(s.get("verbose", False))
         self.chk_bare.setChecked(s.get("bare", False))
-        self.chk_chrome.setChecked(s.get("chrome", False))
+        self.chk_chrome.setCheckState(CHROME_STATES.get(s.get("chrome"), Qt.CheckState.PartiallyChecked))
+        self._chrome_label()
         if HAS_VTE:
             self.chk_framed.setChecked(s.get("framed", True))
         self.chk_screensaver.setChecked(s.get("screensaver", True))
@@ -1203,7 +1209,7 @@ class SessionManager(QMainWindow):
         self.chk_skip_perms.toggled.connect(self._save_settings)
         self.chk_verbose.toggled.connect(self._save_settings)
         self.chk_bare.toggled.connect(self._save_settings)
-        self.chk_chrome.toggled.connect(self._save_settings)
+        self.chk_chrome.stateChanged.connect(self._save_settings)
         self.chk_framed.toggled.connect(self._save_settings)
         self.chk_screensaver.toggled.connect(self._on_screensaver_toggled)
         self.chk_screensaver.toggled.connect(self._save_settings)
@@ -1258,7 +1264,7 @@ class SessionManager(QMainWindow):
             "skip_perms": self.chk_skip_perms.isChecked(),
             "verbose": self.chk_verbose.isChecked(),
             "bare": self.chk_bare.isChecked(),
-            "chrome": self.chk_chrome.isChecked(),
+            "chrome": next(k for k, v in CHROME_STATES.items() if v == self.chk_chrome.checkState()),
             "framed": self.chk_framed.isChecked(),
             "screensaver": self.chk_screensaver.isChecked(),
         })
@@ -1836,9 +1842,16 @@ class SessionManager(QMainWindow):
             flags += " --verbose"
         if self.chk_bare.isChecked():
             flags += " --bare"
-        if self.chk_chrome.isChecked():
+        state = self.chk_chrome.checkState()
+        if state == Qt.CheckState.Checked:
             flags += " --chrome"
+        elif state == Qt.CheckState.Unchecked:
+            flags += " --no-chrome"
         return flags
+
+    def _chrome_label(self):
+        self.chk_chrome.setText({Qt.CheckState.Checked: "--chrome", Qt.CheckState.Unchecked: "--no-chrome"}
+                                .get(self.chk_chrome.checkState(), "chrome: default"))
 
     def new_session(self):
         dialog = NewSessionDialog(self)
