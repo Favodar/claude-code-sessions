@@ -663,6 +663,21 @@ def save_custom_colors(colors):
         json.dump(colors, f, indent=2)
 
 
+def repeated_sessions(sessions, preferred=frozenset()):
+    """Session IDs hidden as repeats: all but one of each (name, project) group, the preferred one if the group has it,
+    else the newest. Running ones always show."""
+    groups = {}
+    for s in sessions:
+        name = display_name(s)
+        if name:
+            groups.setdefault((name, s["project"]), []).append(s)
+    repeats = set()
+    for group in groups.values():
+        group.sort(key=lambda s: (s["sessionId"] in preferred, s["lastTimestamp"] or s["firstTimestamp"] or 0), reverse=True)
+        repeats.update(s["sessionId"] for s in group[1:] if not s["active"])
+    return repeats
+
+
 def load_archived():
     try:
         with open(ARCHIVE_PATH) as f:
@@ -914,10 +929,16 @@ class SessionFilterProxy(QSortFilterProxyModel):
         self.project_filter = ""
         self.archived = set()
         self.show_archived = False
+        self.repeats = set()  # older sessions sharing name and project with a newer one (timer agents that /clear)
+        self.show_repeats = False
         self.deep_sids = None  # session IDs whose transcript contains the search text
 
     def set_show_archived(self, show):
         self.show_archived = show
+        self.invalidateFilter()
+
+    def set_show_repeats(self, show):
+        self.show_repeats = show
         self.invalidateFilter()
 
     def set_deep_sids(self, sids):
@@ -933,6 +954,8 @@ class SessionFilterProxy(QSortFilterProxyModel):
         sid_item = model.item(row, COL_SID)
         sid = sid_item.text() if sid_item else ""
         if (sid in self.archived) != self.show_archived:
+            return False
+        if sid in self.repeats and not self.show_repeats:
             return False
         text = self.filterRegularExpression().pattern().lower()
         if text and not (self.deep_sids is not None and sid in self.deep_sids):
@@ -1034,6 +1057,11 @@ class SessionManager(QMainWindow):
         self.chk_archived.setToolTip("Show archived sessions instead of the others")
         self.chk_archived.setCursor(Qt.CursorShape.PointingHandCursor)
         bar_layout.addWidget(self.chk_archived)
+
+        self.chk_repeats = QCheckBox("Repeats")
+        self.chk_repeats.setToolTip("Also show older sessions that share name and project with a newer one")
+        self.chk_repeats.setCursor(Qt.CursorShape.PointingHandCursor)
+        bar_layout.addWidget(self.chk_repeats)
 
         proj_label = QLabel("Project")
         proj_label.setObjectName("filterLabel")
@@ -1182,6 +1210,7 @@ class SessionManager(QMainWindow):
         self.search.textChanged.connect(lambda: self._deep_timer.start(400))
         self.chk_deep.toggled.connect(self.deep_search)
         self.chk_archived.toggled.connect(self.proxy.set_show_archived)
+        self.chk_repeats.toggled.connect(self.proxy.set_show_repeats)
         self.project_combo.currentTextChanged.connect(self.on_project_filter)
         self.table.selectionModel().selectionChanged.connect(self.on_selection_changed)
         self.chk_skip_perms.toggled.connect(self.update_cmd_preview)
@@ -1605,6 +1634,7 @@ class SessionManager(QMainWindow):
         self._snapshot = self.session_snapshot()
         self.sessions = load_sessions()
         self.proxy.archived = load_archived()
+        self.proxy.repeats = repeated_sessions(self.sessions, self.preferred_sessions())
         self.model.removeRows(0, self.model.rowCount())
 
         projects = set()
@@ -1677,6 +1707,7 @@ class SessionManager(QMainWindow):
         archived = sum(1 for s in self.sessions if s["sessionId"] in self.proxy.archived)
         self.session_count_label.setText(
             f"{len(self.sessions)} sessions  |  {titled} named  |  {active_count} active  |  {archived} archived"
+            f"  |  {len(self.proxy.repeats)} repeats"
         )
         self.proxy.invalidateFilter()
         self.statusbar.showMessage("Ready")
@@ -1749,6 +1780,10 @@ class SessionManager(QMainWindow):
 
     def extend_context_menu(self, menu, session):
         """Hook for variants to add entries."""
+
+    def preferred_sessions(self):
+        """Hook for variants: sessions that stay the visible row of their group of repeats."""
+        return frozenset()
 
     def rename(self, session):
         name, ok = QInputDialog.getText(self, "Rename session", "Name:", text=display_name(session))
