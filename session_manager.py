@@ -29,10 +29,7 @@ def _has_vte():
 
 HAS_VTE = _has_vte()
 
-from PyQt6.QtCore import (
-    Qt, QSortFilterProxyModel, QPropertyAnimation, QTimer, QProcess,
-    QEasingCurve, pyqtProperty, QRect, QPoint, QEvent,
-)
+from PyQt6.QtCore import Qt, QSortFilterProxyModel, QTimer, QProcess, QPoint, QEvent
 from PyQt6.QtGui import (
     QColor, QFont, QPainter, QPalette, QPen,
     QStandardItem, QStandardItemModel,
@@ -47,7 +44,6 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGraphicsDropShadowEffect,
-    QGraphicsOpacityEffect,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -57,18 +53,16 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QStatusBar,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
-CLAUDE_DIR = os.path.expanduser("~/.claude")
+CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 HISTORY_PATH = os.path.join(CLAUDE_DIR, "history.jsonl")
 SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
 PROJECTS_DIR = os.path.join(CLAUDE_DIR, "projects")
-SESSIONS_ROOT = os.path.expanduser("~/claude-sessions")
 # Saved "chrome" setting -> checkbox state; anything else (older true/false saves) is the default: no flag.
 CHROME_STATES = {"on": Qt.CheckState.Checked, "off": Qt.CheckState.Unchecked, "default": Qt.CheckState.PartiallyChecked}
 TRANSCRIPT_CACHE = os.path.expanduser("~/.cache/claude-code-sessions/transcripts.json")
@@ -627,10 +621,16 @@ def relative_time(ts):
     return "just now"
 
 
-_APP_DIR = os.path.dirname(os.path.abspath(__file__))
-CUSTOM_COLORS_PATH = os.path.join(_APP_DIR, "session_colors.json")
-ARCHIVE_PATH = os.path.join(_APP_DIR, "archived.json")
-SETTINGS_PATH = os.path.join(_APP_DIR, "settings.json")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "claude-code-sessions")
+CUSTOM_COLORS_PATH = os.path.join(CONFIG_DIR, "session_colors.json")
+ARCHIVE_PATH = os.path.join(CONFIG_DIR, "archived.json")
+SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
+
+
+def _write_json(path, data, **kw):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f, **kw)
 
 
 def load_settings():
@@ -644,8 +644,11 @@ def load_settings():
 
 
 def save_settings(s):
-    with open(SETTINGS_PATH, "w") as f:
-        json.dump(s, f, indent=2)
+    _write_json(SETTINGS_PATH, s, indent=2)
+
+
+# Parent folder for sessions started with "New Session"; set "sessions_root" in settings.json to change it.
+SESSIONS_ROOT = os.path.expanduser(load_settings().get("sessions_root", "~/claude-sessions"))
 
 
 def load_custom_colors():
@@ -659,8 +662,7 @@ def load_custom_colors():
 
 
 def save_custom_colors(colors):
-    with open(CUSTOM_COLORS_PATH, "w") as f:
-        json.dump(colors, f, indent=2)
+    _write_json(CUSTOM_COLORS_PATH, colors, indent=2)
 
 
 def repeated_sessions(sessions, preferred=frozenset()):
@@ -687,8 +689,7 @@ def load_archived():
 
 
 def save_archived(archived):
-    with open(ARCHIVE_PATH, "w") as f:
-        json.dump(sorted(archived), f)
+    _write_json(ARCHIVE_PATH, sorted(archived))
 
 
 def session_color(sid, custom_colors=None):
@@ -784,8 +785,13 @@ class FramedTerminal(Gtk.Window):
         self.terminal.set_scrollback_lines(10000)
         self.terminal.set_font_scale(1.0)
         # Under XWayland GTK doesn't see the desktop's font settings and falls back to 10pt; use the configured size.
-        mono = Pango.FontDescription.from_string(Gio.Settings.new("org.gnome.desktop.interface").get_string("monospace-font-name"))
-        self.terminal.set_font(Pango.FontDescription.from_string(f"monospace {{mono.get_size() // Pango.SCALE or 11}}"))
+        size = 11
+        # Gio.Settings.new() aborts the process if the schema isn't installed.
+        schemas = Gio.SettingsSchemaSource.get_default()
+        if schemas and schemas.lookup("org.gnome.desktop.interface", True):
+            mono = Pango.FontDescription.from_string(Gio.Settings.new("org.gnome.desktop.interface").get_string("monospace-font-name"))
+            size = mono.get_size() // Pango.SCALE or size
+        self.terminal.set_font(Pango.FontDescription.from_string(f"monospace {{size}}"))
 
         bc = "{border_color}".lstrip("#")
         r0, g0, b0 = int(bc[:2],16)/255, int(bc[2:4],16)/255, int(bc[4:6],16)/255
@@ -1297,6 +1303,7 @@ class SessionManager(QMainWindow):
         if getattr(self, "_in_screensaver_switch", False):
             return
         save_settings({
+            **load_settings(),
             "theme": self.theme_combo.currentData(),
             "skip_perms": self.chk_skip_perms.isChecked(),
             "verbose": self.chk_verbose.isChecked(),
@@ -1872,7 +1879,7 @@ class SessionManager(QMainWindow):
             cmd += " --fork-session"
         cmd += self.launch_flags()
 
-        full_cmd = f"cd {project} && {cmd}" if project and os.path.isdir(project) else cmd
+        full_cmd = f"cd {shlex.quote(project)} && {cmd}" if project and os.path.isdir(project) else cmd
         name_idx = self.table.selectionModel().selectedRows(COL_NAME)
         title = name_idx[0].data() if name_idx and name_idx[0].data() else sid[:12]
         self.launch_terminal(sid, full_cmd, cmd, title)
