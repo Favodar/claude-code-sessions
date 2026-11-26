@@ -7,6 +7,10 @@ you can tell a dozen open sessions apart at a glance.
 
 ![Session list](docs/screenshots/main.png)
 
+A normal afternoon: five sessions in their framed terminals, each in its own color.
+
+![Five framed sessions on a desktop](docs/screenshots/sessions-desktop.png)
+
 ## Features
 
 - **All sessions in one table:** name (your `/rename` title, the agent name or Claude's auto title), start date,
